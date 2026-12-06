@@ -266,6 +266,13 @@ export function hasFullCardImages(entries) {
   return collectCardImages(entries, /^Resources\.卡牌图片\.(.+?)(Jpg|Png)$/).size > 0;
 }
 
+export function hasCompleteFullCardImages(cardTable, entries) {
+  requireColumns(cardTable, ['card_id']);
+  const rows = resolveRows(cardTable.rows);
+  const manifestFull = collectCardImages(entries, /^Resources\.卡牌图片\.(.+?)(Jpg|Png)$/);
+  return [...rows.keys()].every((id) => manifestFull.has(normalize(id)));
+}
+
 export function buildCardsWithStats(cardTable, sidTable, entries, { bundleResources = null, previous = [] } = {}) {
   requireColumns(cardTable, ['card_id', 'card_box_id', 'card_id_jpn', 'card_name', 'card_mode', 'is_evolve',
     'rarity', 'class', 'category_1', 'category_2', 'type', 'cost', 'attack', 'life', 'skill_text', 'extra_text', 'deckType', '备注']);

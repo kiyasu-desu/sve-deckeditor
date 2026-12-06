@@ -9,7 +9,7 @@ import {
   DISCOVERY_URL, PRODUCTION_API, CDN, CODEPUSH_UPDATE_CHECK_URL, CODEPUSH_DOWNLOAD_ORIGIN,
   CODEPUSH_DOWNLOAD_PREFIX, CODEPUSH_BUNDLE_ENTRY, parseCsv, parseManifest, selectProductionServer,
   resourceUrl, codePushDownloadUrl, extractZipEntry, parseBundleResources, hasFullCardImages,
-  buildCards, validateCards, themeOf, sha256,
+  hasCompleteFullCardImages, buildCards, validateCards, themeOf, sha256,
 } from '../scripts/card-pool.mjs';
 import { updateCards, downloadText } from '../scripts/update-cards.mjs';
 
@@ -123,7 +123,7 @@ async function fixture(t) {
     assert(responses.has(url), 'Unexpected network request: ' + url);
     return new Response(responses.get(url));
   };
-  return { root, key, fetchImpl, responses, inputs, setTable, oldText };
+  return { root, key, codePushKey: '', fetchImpl, responses, inputs, setTable, oldText };
 }
 
 test('updater dry run writes nothing; apply is repeatable and metadata matches the bytes', async (t) => {
@@ -374,4 +374,39 @@ test('lagging CodePush temporarily falls back to thumbnail for new cards and upg
   assert.deepEqual(syncRun.imageStats, { manifestFull: 0, codePushFull: 2, preservedPrevious: 0, manifestThumbnail: 0 });
   cards = JSON.parse(await fs.readFile(path.join(f.root, 'data/cards.json'), 'utf8'));
   assert.equal(cards.find((c) => c.id === 'BP20-001SC').md5, 'e'.repeat(32));
+});
+
+test('incomplete mixed manifest still fetches CodePush for cards missing full-res entries', async (t) => {
+  const f = await fixture(t);
+  const cpKey = 'cp-fixture-key-value';
+  const bundleObj = {
+    'Resources.配表.卡牌配表Utf8Csv': '1'.repeat(32) + '.csv',
+    'Resources.配表.cardMasterShortIdCsv': '2'.repeat(32) + '.csv',
+    'Resources.配表.卡盒配表Utf8Csv': '3'.repeat(32) + '.csv',
+    'Resources.卡牌图片.BP01001SCJpg': 'a'.repeat(32) + '.jpg',
+    'Resources.卡牌图片.BP20001SCJpg': 'e'.repeat(32) + '.jpg',
+  };
+  const { resources } = switchFixtureToThumbnails(f, { bundleEntries: bundleObj, codePushKeyValue: cpKey });
+  const mixedManifest = [...resources, image('BP01-001SC'), thumbImage('BP20-001SC')]
+    .map((e) => [e.name, e.hash, e.size, e.ext].join(','))
+    .join('\n');
+  f.responses.set(manifestUrl, mixedManifest);
+
+  const parsedEntries = parseManifest(mixedManifest);
+  assert.equal(hasFullCardImages(parsedEntries), true);
+  assert.equal(hasCompleteFullCardImages(f.inputs[0], parsedEntries), false);
+
+  const res = await updateCards({ ...f, codePushKey: cpKey, apply: true, now: () => '2026-12-06T00:00:00.000Z' });
+  assert.equal(res.applied, true);
+  assert.equal(res.warnings.length, 0);
+  assert.deepEqual(res.imageStats, { manifestFull: 1, codePushFull: 1, preservedPrevious: 0, manifestThumbnail: 0 });
+  const cards = JSON.parse(await fs.readFile(path.join(f.root, 'data/cards.json'), 'utf8'));
+  assert.equal(cards.find((c) => c.id === 'BP01-001SC').md5, 'a'.repeat(32));
+  assert.equal(cards.find((c) => c.id === 'BP20-001SC').md5, 'e'.repeat(32));
+  const meta = JSON.parse(await fs.readFile(path.join(f.root, 'data/pool-version.json'), 'utf8'));
+  assert.equal(meta.source.imageSource, 'manifest-and-codepush');
+
+  const second = await updateCards({ ...f, codePushKey: cpKey, apply: true, now: () => '2026-12-07T00:00:00.000Z' });
+  assert.equal(second.changed, false);
+  assert.equal(second.applied, false);
 });

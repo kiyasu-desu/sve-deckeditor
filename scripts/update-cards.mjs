@@ -7,7 +7,7 @@ import CryptoJS from '../lib/crypto-js.js';
 import {
   DISCOVERY_URL, CDN, CODEPUSH_UPDATE_CHECK_URL, CODEPUSH_BUNDLE_ENTRY, sha256, parseCsv,
   parseManifest, selectProductionServer, resourceUrl, codePushDownloadUrl, extractZipEntry,
-  parseBundleResources, hasFullCardImages, buildCardsWithStats, validateCards, poolMetadata,
+  parseBundleResources, hasCompleteFullCardImages, buildCardsWithStats, validateCards, poolMetadata,
 } from './card-pool.mjs';
 
 const DEFAULT_ROOT = fileURLToPath(new URL('../', import.meta.url));
@@ -118,7 +118,7 @@ export async function updateCards({ root = DEFAULT_ROOT, key = process.env.SVE_T
     if (!plain || !plain.includes(',')) throw new Error(`Empty or invalid decrypted table: ${e.name}`);
     return parseCsv(plain);
   }));
-  const manifestHasFullImages = hasFullCardImages(entries);
+  const manifestHasFullImages = hasCompleteFullCardImages(tables[0], entries);
   let bundleResources = null;
   let codePushInfo = null;
   const warnings = [];
@@ -136,7 +136,7 @@ export async function updateCards({ root = DEFAULT_ROOT, key = process.env.SVE_T
         warnings.push(`CodePush 高清图拉取失败（${error.message}），已保留旧卡高清图映射，新增卡将回退缩略图`);
       }
     } else {
-      warnings.push('主清单仅含缩略图且未配置 SVE_CODEPUSH_KEY，已保留旧卡高清图映射，新增卡将回退缩略图');
+      warnings.push('主清单缺少部分或全部高清卡图且未配置 SVE_CODEPUSH_KEY，已保留旧卡高清图映射，新增卡将回退缩略图');
     }
   }
 
@@ -151,7 +151,7 @@ export async function updateCards({ root = DEFAULT_ROOT, key = process.env.SVE_T
   };
   if (!manifestHasFullImages) {
     source.imageSource = imageStats.codePushFull > 0 && imageStats.preservedPrevious === 0 && imageStats.manifestThumbnail === 0
-      ? 'codepush-full'
+      ? (imageStats.manifestFull > 0 ? 'manifest-and-codepush' : 'codepush-full')
       : imageStats.codePushFull > 0
         ? 'codepush-mixed'
         : 'preserved-and-thumbnail';
