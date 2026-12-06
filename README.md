@@ -20,33 +20,18 @@
 
 ### 图片加载
 
-游戏资源放在网易 CDN 上，但**返回的不是图片字节**，而是「路径前缀 + base64」文本：
+游戏资源放在网易 CDN 上，返回的是 **「加密 tail 字符数 + 分隔符 `/a/a/` + 明文 base64 主体 + AES-ECB 加密的末尾 base64 字符」**：
 
 ```
-152/a/a/iVBORw0KGgoAAAANSUhEUgAAAOgAAADm...
-└─前缀─┘ └────── 真正的 base64 ──────┘
+152/a/a//9j/4AAQSkZJ...<明文 base64 主体>...<最后 152 个密文字符>
+└len┘└───分隔符───┘                                 └──── AES-ECB 密文 ────┘
 ```
 
-因此必须在前端剥掉前缀、base64 解码后再交给 `<img>`。实现见 `app.js` 的 `decodeGsfText()` / `cardImageUrl()`：
-
-- 解码结果写入 **Cache API**，二次访问不再走网络
-- **IntersectionObserver** 懒加载，进入视口才取图
-- **并发闸门**（6 路）避免连接被打满
+- **前端（`app.js` / `serve.mjs`）**：前端不携带配表密钥。`decodeGsfText()` 解析 `<c>/a/a/` 前缀并剥掉末尾 `c` 个密文字符，再对明文部分做 base64 解码，避免把密文当作图像流解出右下角彩色马赛克或非法 JPEG 标记；随后按字节格式补全尾部标记（JPEG 补 `FF D9` EOI 解决 Chrome 高度 `1041px` 等帧停留在未完成状态导致黑框的问题；PNG 经 `normalizePng()` 修复 `IDAT`/补 `IEND` 后在浏览器内无损画布转标准 JPEG），并写入 **Cache API**（`sve-img-v5`）。
+- **网格缩略图（`scripts/build-card-thumbnails.py`）**：Pages 发布流程在 CI 传入 `SVE_TABLE_KEY` 时可直接在构建期用 AES-ECB-PKCS7 完整解密末尾字符，产出逐像素无损还原的 256px WebP 缩略图；无密钥本地运行则自动回退为剥离密文尾段。
+- **IntersectionObserver / 虚拟窗口** 按需加载，**并发闸门**（6 路）避免连接被打满
 - CDN 连续失败时自动回退到同源 `/img/` 代理（自建服务器时可用）
-
-> 注：CDN 上的图片**普遍是被截断的数据流** —— JPEG 缺 EOI（熵编码数据没有结束标记）、
-> PNG 缺 IEND。解码器只能解到截断点，最后一个 MCU 填出来的是垃圾像素。
-> JPEG 的 MCU 按「从上到下、从左到右」排列，所以垃圾**必然出现在右下角**。
->
-> 处理方式：解码后立刻在 canvas 上修补 —— 卡片右上角的圆角是干净的且与右下角对称，
-> 把右上角一块垂直翻转后贴到右下角（上边缘羽化 8px），既盖掉噪点又还原了圆角。
-> 见 `app.js` 的 `repairCardCorner()`。
->
-> 注意这里**不能用 `createImageBitmap()`**：它对截断的图片会直接 reject，
-> 而 `<img>` 走的是容错解码路径。所以用 `<img>` 载入 blob 再 `drawImage`。
->
-> 职业图标损失更严重（可达 9% 高度，底部明显被裁），
-> 因此仓库内的图标是用 PIL 重新编码过的完整 PNG。
+- 职业图标已用 PIL 重新编码为完整 PNG 随仓库发布。
 
 ### 卡组码算法
 
@@ -100,7 +85,7 @@ node serve.mjs          # 默认 8099，可用 PORT 环境变量修改
 `serve.mjs` 除托管静态文件外，还提供 `/img/<md5>` 代理：从 CDN 取图、解码并落盘缓存。
 前端会自动检测（本机环境优先走代理，CDN 连续失败时也会回退），因此同一份代码两种部署都能用。
 
-卡池优先使用 256px 宽的 WebP 缩略图。Pages 发布流程会根据卡表生成并缓存缩略图，长按放大和导出图片按需取原图。本地可以先生成部分卡池用于验证：
+卡池优先使用 256px 宽的 WebP 缩略图（`data/card-thumbs/v2/`）。Pages 发布流程会在传入 `SVE_TABLE_KEY` 时解密完整图片尾段并生成/缓存缩略图；长按放大和导出图片按需从 CDN 拉取原图并剥离末尾密文。本地可以先生成部分卡池用于验证（未设 `SVE_TABLE_KEY` 时自动按剥离密文模式生成）：
 
 ```bash
 python -m pip install Pillow==12.3.0

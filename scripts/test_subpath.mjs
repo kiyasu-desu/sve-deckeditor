@@ -64,7 +64,7 @@ for (const p of ['data/cards.json', 'data/pool-version.json', 'lib/crypto-js.js'
   const res = await fetch(BASE + p);
   check(res.ok, `${p}  -> ${res.status}  ${((await res.arrayBuffer()).byteLength / 1024).toFixed(0)}KB`);
 }
-const thumbPath = 'data/card-thumbs/v1/';
+const thumbPath = 'data/card-thumbs/v2/';
 if (fs.existsSync(thumbPath + 'manifest.json')) {
   const manifest = await fetch(BASE + thumbPath + 'manifest.json');
   check(manifest.ok, '缩略图索引可以从站点子路径读取');

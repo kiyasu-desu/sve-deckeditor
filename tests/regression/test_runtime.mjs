@@ -242,7 +242,7 @@ const [workingKey, brokenKey] = [51, 52].map(sid => {
   const card = cardData.find(c => c.sid === sid);
   return card.md5 + (card.imgExt || '.jpg');
 });
-const thumbPath = 'data/card-thumbs/v1/';
+const thumbPath = 'data/card-thumbs/v2/';
 const brokenThumbnail = thumbPath + brokenKey + '.webp';
 sandbox.fetch = async (url, opts) => {
   const u = String(url);

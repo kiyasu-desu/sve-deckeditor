@@ -14,7 +14,7 @@
 
   const KEY = 'kcrsJtKRaoxBQSaPD1qO/IWKza0AfzLauCv7RgEbPyM=';
   const IV = 'g6rMfAsWbbacxpMyR7wGfA==';
-  const VERSION = 'v67';
+  const VERSION = 'v68';
 
   // 联动主题 -> 卡盒
   // 注意：主题归属以 cards.json 里预计算好的 card.theme 为准（构建时由 tools/add-theme.mjs 写入）。
@@ -61,11 +61,11 @@
   // 解码结果写入 Cache API，二次访问直接命中，不再走网络。
   // 若 CDN 连续失败，自动回退到同源 /img/ 代理（本地开发或自建服务器时可用）。
   const CDN_BASE = 'https://betasystem.gsf.netease.com/';
-  // v2：加入右下角噪点修复，缓存键跟着变，避免沿用旧的无修复图
-  const IMG_CACHE_NAME = 'sve-img-v4';
+  // v5：剥离 <c>/a/a/ 末尾 AES 密文段并补齐 JPEG EOI / PNG IEND（移除右下角镜像修补）
+  const IMG_CACHE_NAME = 'sve-img-v5';
   const IMG_CONCURRENCY = 6;
   const IMG_MEMORY_LIMIT = 24 * 1024 * 1024;
-  const CARD_THUMB_PATH = 'data/card-thumbs/v1/';
+  const CARD_THUMB_PATH = 'data/card-thumbs/v2/';
 
   let imgCacheStore = null;       // Cache API 句柄（不可用时为 null）
   let imgCdnFails = 0;            // CDN 连续失败次数，超过阈值改走同源代理
@@ -75,6 +75,7 @@
   let imgRunning = 0;
   const imgQueue = [];
   let cardThumbnails;
+  let loadedCardThumbnails = null;
 
   async function loadCardThumbnails() {
     try {
@@ -83,10 +84,14 @@
       const response = await fetch(CARD_THUMB_PATH + 'manifest.json', options);
       if (response.ok) {
         const keys = await response.json();
-        if (Array.isArray(keys)) return new Set(keys);
+        if (Array.isArray(keys)) {
+          loadedCardThumbnails = new Set(keys);
+          return loadedCardThumbnails;
+        }
       }
     } catch (e) { /* 没有缩略图时按需取原图 */ }
-    return new Set();
+    loadedCardThumbnails = new Set();
+    return loadedCardThumbnails;
   }
 
   async function openImgCache() {
@@ -98,17 +103,44 @@
     return imgCacheStore;
   }
 
-  /** base64 文本 → 真正的图片字节（返回 { bytes, mime } 或 null） */
+  /**
+   * 解码 GSF 文本资源：<c>/a/a/<明文 base64 主体><c 字符 AES-ECB 密文尾段>。
+   * 剥掉末尾密文后再做 base64 解码，避免密文作为图片尾流被解出右下角噪点或触发解码异常。
+   */
   function decodeGsfText(txt) {
-    const pngAt = txt.indexOf('iVBORw0KGgo');
-    const jpgAt = txt.indexOf('/9j/');
+    let source = txt;
+    let strippedTail = false;
+    const sep = txt.indexOf('/a/a/');
+    if (sep > 0 && sep <= 8) {
+      const prefix = txt.slice(0, sep);
+      if (/^\d+$/.test(prefix)) {
+        const cipherLen = Number(prefix);
+        const body = txt.slice(sep + 5);
+        if (cipherLen > 0 && body.length > cipherLen) {
+          source = body.slice(0, body.length - cipherLen);
+          strippedTail = true;
+        } else {
+          source = body;
+        }
+      }
+    }
+    const pngAt = source.indexOf('iVBORw0KGgo');
+    const jpgAt = source.indexOf('/9j/');
     let at = -1;
     let mime = 'image/png';
     if (pngAt >= 0 && (jpgAt < 0 || pngAt < jpgAt)) { at = pngAt; mime = 'image/png'; }
     else if (jpgAt >= 0) { at = jpgAt; mime = 'image/jpeg'; }
     if (at < 0) return null;
     try {
-      const b64 = txt.slice(at).replace(/[^A-Za-z0-9+/=]/g, '');
+      let b64 = source.slice(at).replace(/[^A-Za-z0-9+/=]/g, '');
+      if (strippedTail) {
+        b64 = b64.replace(/=/g, '');
+        b64 = b64.slice(0, b64.length - (b64.length % 4));
+      } else {
+        if (b64.length % 4 === 1) b64 = b64.slice(0, -1);
+        if (b64.length % 4 !== 0) b64 += '='.repeat(4 - (b64.length % 4));
+      }
+      if (!b64) return null;
       const bin = atob(b64);
       const bytes = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
@@ -118,21 +150,105 @@
     } catch (e) { return null; }
   }
 
-  // ============================================================ 右下角噪点修复
-  // 官方资源本身是被截断的 JPEG/PNG（扫描数据末尾缺一小段），解码器只能解到截断点，
-  // 最后一个 MCU 填出来的就是垃圾像素 —— 表现为卡片右下角的彩色噪点。
-  //
-  // 修法：卡片右上角的圆角是干净的，且与右下角形状对称；
-  //       把右上角那块垂直翻转后贴到右下角（上边缘做羽化），既能盖掉噪点，
-  //       又能把被破坏的圆角还原出来。实测 64x36 的框对 744x1039 的图效果最好。
-  //
-  // 注意：这里**不能用 createImageBitmap** —— 它对截断的 JPEG 会直接 reject，
-  //       而 <img> 走的是容错解码路径（能显示），所以必须用 <img> 再 drawImage。
-  // 修补时按饱和度门控：只换彩色噪点，灰白色的版权文字原样保留（否则文字会被盖掉）。
-  const CORNER_FIX = { enabled: true, wRatio: 0.086, hRatio: 0.035 };
-  // 诊断计数：控制台输入 __sveCornerFix 可查看修复成功/失败次数
-  const cornerStat = { fixed: 0, clean: 0, failed: 0 };
-  try { window.__sveCornerFix = cornerStat; } catch (e) { /* ignore */ }
+  // ============================================================ 图片格式补全
+  // 剥离末尾 AES 密文后，JPEG 仅缺少 EOI (FF D9)，PNG 可能缺少最后一个 IDAT 的完整长度/IEND。
+  // 这里按真实字节格式补齐结构标记，保证 Chrome / Safari / Firefox 都能作为完整帧即时渲染。
+  const PNG_SIGNATURE = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+  const PNG_END = Uint8Array.of(0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82);
+  let crcTable = null;
+
+  function crc32(bytes) {
+    if (!crcTable) {
+      crcTable = new Uint32Array(256);
+      for (let n = 0; n < 256; n += 1) {
+        let c = n;
+        for (let k = 0; k < 8; k += 1) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+        crcTable[n] = c >>> 0;
+      }
+    }
+    let crc = 0xFFFFFFFF;
+    for (let i = 0; i < bytes.length; i += 1) {
+      crc = crcTable[(crc ^ bytes[i]) & 0xFF] ^ (crc >>> 8);
+    }
+    return (crc ^ 0xFFFFFFFF) >>> 0;
+  }
+
+  function ensureJpegEoi(bytes) {
+    if (bytes.length >= 2 && bytes[bytes.length - 2] === 0xFF && bytes[bytes.length - 1] === 0xD9) {
+      return bytes;
+    }
+    const out = new Uint8Array(bytes.length + 2);
+    out.set(bytes, 0);
+    out[bytes.length] = 0xFF;
+    out[bytes.length + 1] = 0xD9;
+    return out;
+  }
+
+  function isAsciiAlpha4(bytes, offset) {
+    for (let i = 0; i < 4; i += 1) {
+      const ch = bytes[offset + i];
+      if (!((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122))) return false;
+    }
+    return true;
+  }
+
+  function readUint32BE(bytes, offset) {
+    return ((bytes[offset] << 24) | (bytes[offset + 1] << 16)
+      | (bytes[offset + 2] << 8) | bytes[offset + 3]) >>> 0;
+  }
+
+  function writeUint32BE(bytes, offset, value) {
+    bytes[offset] = (value >>> 24) & 0xFF;
+    bytes[offset + 1] = (value >>> 16) & 0xFF;
+    bytes[offset + 2] = (value >>> 8) & 0xFF;
+    bytes[offset + 3] = value & 0xFF;
+  }
+
+  function concatBytes(a, b) {
+    const out = new Uint8Array(a.length + b.length);
+    out.set(a, 0);
+    out.set(b, a.length);
+    return out;
+  }
+
+  function normalizePng(bytes) {
+    if (bytes.length < PNG_SIGNATURE.length) return { bytes, complete: false };
+    for (let i = 0; i < PNG_SIGNATURE.length; i += 1) {
+      if (bytes[i] !== PNG_SIGNATURE[i]) return { bytes, complete: false };
+    }
+    let pos = PNG_SIGNATURE.length;
+    let hasPixels = false;
+    while (pos + 8 <= bytes.length) {
+      if (!isAsciiAlpha4(bytes, pos + 4)) break;
+      const size = readUint32BE(bytes, pos);
+      const end = pos + 12 + size;
+      const isIdat = bytes[pos + 4] === 0x49 && bytes[pos + 5] === 0x44
+        && bytes[pos + 6] === 0x41 && bytes[pos + 7] === 0x54;
+      const isIend = bytes[pos + 4] === 0x49 && bytes[pos + 5] === 0x45
+        && bytes[pos + 6] === 0x4E && bytes[pos + 7] === 0x44;
+      if (end > bytes.length) {
+        if (isIdat) {
+          const pixels = bytes.subarray(pos + 8);
+          const out = new Uint8Array(pos + 12 + pixels.length + PNG_END.length);
+          out.set(bytes.subarray(0, pos), 0);
+          writeUint32BE(out, pos, pixels.length);
+          out.set(bytes.subarray(pos + 4, pos + 8), pos + 4);
+          out.set(pixels, pos + 8);
+          const crcVal = crc32(out.subarray(pos + 4, pos + 8 + pixels.length));
+          writeUint32BE(out, pos + 8 + pixels.length, crcVal);
+          out.set(PNG_END, pos + 12 + pixels.length);
+          return { bytes: out, complete: false };
+        }
+        break;
+      }
+      if (isIend) return { bytes: bytes.subarray(0, end), complete: true };
+      if (isIdat) hasPixels = true;
+      pos = end;
+    }
+    return hasPixels
+      ? { bytes: concatBytes(bytes.subarray(0, pos), PNG_END), complete: false }
+      : { bytes, complete: false };
+  }
 
   /** 把 blob 载入成可 drawImage 的 <img>；失败返回 null */
   function blobToImg(blob, signal) {
@@ -160,63 +276,38 @@
     });
   }
 
-  async function repairCardCorner(blob, signal) {
-    if (!CORNER_FIX.enabled) return { blob, status: 'clean' };
-    if (typeof document === 'undefined' || typeof CanvasRenderingContext2D === 'undefined') {
-      return { blob, status: 'failed' };
+  async function finalizeCardImage(bytes, mime, signal) {
+    const isJpeg = mime === 'image/jpeg' || (bytes[0] === 0xFF && bytes[1] === 0xD8);
+    if (isJpeg) {
+      return { blob: new Blob([ensureJpegEoi(bytes)], { type: 'image/jpeg' }), cacheable: true };
     }
-    const img = await blobToImg(blob, signal);
-    if (!img) return { blob, status: 'failed' };
-    const w = img.naturalWidth;
-    const h = img.naturalHeight;
-    if (w < 200 || h < 200) return { blob, status: 'clean' };
-    const cw = Math.max(32, Math.round(w * CORNER_FIX.wRatio));
-    const ch = Math.max(18, Math.round(h * CORNER_FIX.hRatio));
-    if (cw * 2 >= w || ch * 2 >= h) return { blob, status: 'clean' };
+    const isPng = mime === 'image/png' || (bytes[0] === 0x89 && bytes[1] === 0x50);
+    if (!isPng) {
+      return { blob: new Blob([bytes], { type: mime }), cacheable: true };
+    }
+    const { bytes: normalized, complete } = normalizePng(bytes);
+    const pngBlob = new Blob([normalized], { type: 'image/png' });
+    if (complete) return { blob: pngBlob, cacheable: true };
+    if (typeof document === 'undefined' || typeof CanvasRenderingContext2D === 'undefined') {
+      return { blob: pngBlob, cacheable: false };
+    }
+    // 截断的 PNG（末尾可能少最后一行或缺完整 zlib 尾流）：在浏览器里用 <img> 容错解码并重编码为标准 JPEG
+    const img = await blobToImg(pngBlob, signal);
+    if (!img) return { blob: null, cacheable: false };
     try {
       const cv = document.createElement('canvas');
-      cv.width = w;
-      cv.height = h;
-      const ctx = cv.getContext('2d', { willReadFrequently: true });
+      cv.width = img.naturalWidth;
+      cv.height = img.naturalHeight;
+      const ctx = cv.getContext('2d');
       ctx.drawImage(img, 0, 0);
-
-      // 取右上角一块，垂直翻转后贴到右下角
-      // 关键：**按饱和度门控** —— 只替换彩色噪点，灰白色的版权文字原样保留。
-      //       否则整块盲盖会把 "Published by NetEase Games" 盖掉。
-      const src = ctx.getImageData(w - cw, 0, cw, ch);
-      const dst = ctx.getImageData(w - cw, h - ch, cw, ch);
-      const s = src.data;
-      const d = dst.data;
-      const SAT_LO = 30;      // 低于此饱和度一律当作文本/边框，保留
-      const SAT_HI = 55;      // 高于此饱和度全量替换
-      let replaced = 0;
-      for (let y = 0; y < ch; y += 1) {
-        const sy = ch - 1 - y;                       // 垂直翻转
-        for (let x = 0; x < cw; x += 1) {
-          const di = (y * cw + x) * 4;
-          const r = d[di]; const g = d[di + 1]; const b = d[di + 2];
-          const sat = Math.max(r, g, b) - Math.min(r, g, b);
-          if (sat <= SAT_LO) continue;               // 灰白 → 保留（文字、边框）
-          const a = sat >= SAT_HI ? 1 : (sat - SAT_LO) / (SAT_HI - SAT_LO);
-          const si = (sy * cw + x) * 4;
-          d[di] = s[si] * a + r * (1 - a);
-          d[di + 1] = s[si + 1] * a + g * (1 - a);
-          d[di + 2] = s[si + 2] * a + b * (1 - a);
-          replaced += 1;
-        }
-      }
-      if (!replaced) return { blob, status: 'clean' };
-      ctx.putImageData(dst, w - cw, h - ch);
-
-      // 卡图不透明，统一转 JPEG（体积比原 PNG 小很多）
       const out = await new Promise((resolve) => {
         try { cv.toBlob((b) => resolve(b), 'image/jpeg', 0.92); }
         catch (e) { resolve(null); }
       });
-      if (!out || !out.size) return { blob, status: 'failed' };
-      return { blob: out, status: 'fixed' };
+      if (out && out.size) return { blob: out, cacheable: true };
+      return { blob: pngBlob, cacheable: false };
     } catch (e) {
-      return { blob, status: 'failed' };
+      return { blob: pngBlob, cacheable: false };
     }
   }
 
@@ -272,10 +363,9 @@
         mime = dec.mime;
       }
       if (!useProxy) imgCdnFails = 0;
-      const { blob, status } = await repairCardCorner(new Blob([bytes], { type: mime }), signal);
-      if (signal.aborted) return null;
-      cornerStat[status] += 1;
-      if (cache && status !== 'failed') {
+      const { blob, cacheable } = await finalizeCardImage(bytes, mime, signal);
+      if (signal.aborted || !blob) return null;
+      if (cache && cacheable) {
         cache.put(reqUrl, new Response(blob, { headers: { 'content-type': blob.type || mime } })).catch(() => {});
       }
       return blob;
@@ -372,14 +462,16 @@
     releaseImageUrl(img);
   }
 
-  async function showOriginalImage(img, md5, ext) {
-    clearOriginalImage(img);
+  async function showOriginalImage(img, md5, ext, { keepCurrent = false, onError = null } = {}) {
+    if (keepCurrent) originalImageRequests.delete(img);
+    else clearOriginalImage(img);
     const request = {};
     originalImageRequests.set(img, request);
     const blob = await cardImageBlob(md5, ext);
     if (originalImageRequests.get(img) !== request || !img.isConnected) return true;
     originalImageRequests.delete(img);
     if (!blob) return false;
+    if (onError) img.onerror = onError;
     assignImageUrl(img, blob, (url) => { img.src = url; });
     return true;
   }
@@ -820,8 +912,26 @@
   function showZoom(c) {
     const img = $('zoomImg');
     img.onerror = null;
-    if (c.md5) showOriginalImage(img, c.md5, c.imgExt);
-    else clearOriginalImage(img);
+    clearOriginalImage(img);
+    if (c.md5) {
+      const key = c.md5 + (c.imgExt || '.jpg');
+      const thumbUrl = loadedCardThumbnails?.has(key) ? CARD_THUMB_PATH + key + '.webp' : '';
+      const fallbackToThumb = () => {
+        img.onerror = null;
+        releaseImageUrl(img);
+        if (thumbUrl) img.src = thumbUrl;
+        else img.removeAttribute('src');
+      };
+      if (imgBlobs.has(key)) {
+        showOriginalImage(img, c.md5, c.imgExt, { onError: fallbackToThumb });
+      } else {
+        if (thumbUrl) img.src = thumbUrl;
+        showOriginalImage(img, c.md5, c.imgExt, {
+          keepCurrent: Boolean(thumbUrl),
+          onError: fallbackToThumb,
+        });
+      }
+    }
     const troops = troopList(c);
     $('zoomInfo').innerHTML = `<b>${c.name || c.id}</b>　${c.id}<br>`
       + `费用 ${c.cost ?? '-'} · ${c.cls || '-'} · ${c.rare || '-'}`
@@ -832,7 +942,9 @@
   }
   function hideZoom() {
     $('zoom').classList.add('hidden');
-    clearOriginalImage($('zoomImg'));
+    const img = $('zoomImg');
+    img.onerror = null;
+    clearOriginalImage(img);
   }
 
   // 悬停效果提示（不含 shortId）

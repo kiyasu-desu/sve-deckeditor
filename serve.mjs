@@ -14,7 +14,7 @@ import path from 'node:path';
 
 const ROOT = path.dirname(path.resolve(process.argv[1] || '.'));
 const PORT = Number(process.env.PORT || 8099);
-const CACHE_DIR = path.join(ROOT, '.imgcache');
+const CACHE_DIR = path.join(ROOT, '.imgcache', 'img-v2');
 const CDN = 'https://betasystem.gsf.netease.com/';
 
 fs.mkdirSync(CACHE_DIR, { recursive: true });
@@ -42,11 +42,62 @@ let cacheMiss = 0;
  * 返回 { buf, mime }。
  */
 const JPEG_MAGIC = Buffer.from([0xFF, 0xD8, 0xFF]);
-const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4E, 0x47]);
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+const PNG_END = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82]);
+
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf) {
+  let crc = 0xFFFFFFFF;
+  for (let i = 0; i < buf.length; i += 1) crc = CRC_TABLE[(crc ^ buf[i]) & 0xFF] ^ (crc >>> 8);
+  return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+
+function ensureJpegEoi(buf) {
+  if (buf.length >= 2 && buf[buf.length - 2] === 0xFF && buf[buf.length - 1] === 0xD9) return buf;
+  return Buffer.concat([buf, Buffer.from([0xFF, 0xD9])]);
+}
+
+function normalizePng(buf) {
+  if (buf.length < PNG_MAGIC.length || !buf.subarray(0, 8).equals(PNG_MAGIC)) return buf;
+  let pos = 8;
+  let hasPixels = false;
+  while (pos + 8 <= buf.length) {
+    const typeBuf = buf.subarray(pos + 4, pos + 8);
+    if (!/^[A-Za-z]{4}$/.test(typeBuf.toString('ascii'))) break;
+    const size = buf.readUInt32BE(pos);
+    const type = typeBuf.toString('ascii');
+    const end = pos + 12 + size;
+    if (end > buf.length) {
+      if (type === 'IDAT') {
+        const pixels = buf.subarray(pos + 8);
+        const lenBuf = Buffer.allocUnsafe(4);
+        lenBuf.writeUInt32BE(pixels.length, 0);
+        const chunk = Buffer.concat([typeBuf, pixels]);
+        const crcBuf = Buffer.allocUnsafe(4);
+        crcBuf.writeUInt32BE(crc32(chunk), 0);
+        return Buffer.concat([buf.subarray(0, pos), lenBuf, chunk, crcBuf, PNG_END]);
+      }
+      break;
+    }
+    if (type === 'IEND') return buf.subarray(0, end);
+    if (type === 'IDAT') hasPixels = true;
+    pos = end;
+  }
+  return hasPixels ? Buffer.concat([buf.subarray(0, pos), PNG_END]) : buf;
+}
 
 function sniff(buf) {
-  if (buf.length > 3 && buf.subarray(0, 3).equals(JPEG_MAGIC)) return { buf, mime: 'image/jpeg' };
-  if (buf.length > 4 && buf.subarray(0, 4).equals(PNG_MAGIC)) return { buf, mime: 'image/png' };
+  if (buf.length > 3 && buf.subarray(0, 3).equals(JPEG_MAGIC)) return { buf: ensureJpegEoi(buf), mime: 'image/jpeg' };
+  if (buf.length > 8 && buf.subarray(0, 8).equals(PNG_MAGIC)) return { buf: normalizePng(buf), mime: 'image/png' };
   return null;
 }
 
@@ -55,18 +106,35 @@ function decodeGsfImage(buf) {
   if (direct) return direct;                       // 已是标准图片
   try {
     const txt = buf.toString('ascii').trim();
-    // 资源文本形如 "152/a/a/iVBORw0KGgoAAAAN..." —— 前面还有一段路径前缀，
-    // 直接整体 base64 解码会错位（错位结果甚至可能碰巧以 FF D8 FF 开头），
-    // 因此直接定位真正的图片 base64 签名。
-    const pngAt = txt.indexOf('iVBORw0KGgo');      // PNG 的 base64 开头
-    const jpgAt = txt.indexOf('/9j/');             // JPEG 的 base64 开头
+    let source = txt;
+    let strippedTail = false;
+    const sep = txt.indexOf('/a/a/');
+    if (sep > 0 && sep <= 8) {
+      const prefix = txt.slice(0, sep);
+      if (/^\d+$/.test(prefix)) {
+        const cipherLen = Number(prefix);
+        const body = txt.slice(sep + 5);
+        if (cipherLen > 0 && body.length > cipherLen) {
+          source = body.slice(0, body.length - cipherLen);
+          strippedTail = true;
+        } else {
+          source = body;
+        }
+      }
+    }
+    const pngAt = source.indexOf('iVBORw0KGgo');      // PNG 的 base64 开头
+    const jpgAt = source.indexOf('/9j/');             // JPEG 的 base64 开头
     let at = -1;
     let mime = 'image/png';
     if (pngAt >= 0 && (jpgAt < 0 || pngAt < jpgAt)) { at = pngAt; mime = 'image/png'; }
     else if (jpgAt >= 0) { at = jpgAt; mime = 'image/jpeg'; }
     if (at < 0) return { buf, mime: 'application/octet-stream' };
 
-    const b64 = txt.slice(at).replace(/[^A-Za-z0-9+/=]/g, '');
+    let b64 = source.slice(at).replace(/[^A-Za-z0-9+/=]/g, '');
+    if (strippedTail) {
+      b64 = b64.replace(/=/g, '');
+      b64 = b64.slice(0, b64.length - (b64.length % 4));
+    }
     const bin = Buffer.from(b64, 'base64');
     const got = sniff(bin);
     return got || { buf: bin, mime };
@@ -87,7 +155,7 @@ async function imageProxy(res, md5, ext) {
     res.writeHead(400, { 'content-type': 'text/plain' }).end('bad md5');
     return;
   }
-  const cached = path.join(CACHE_DIR, `${md5}.jpg`);   // 本地统一存成 jpg
+  const cached = path.join(CACHE_DIR, `${md5}${ext === '.png' ? '.png' : '.jpg'}`);
   if (fs.existsSync(cached)) {
     cacheHits += 1;
     sendImage(res, cached);

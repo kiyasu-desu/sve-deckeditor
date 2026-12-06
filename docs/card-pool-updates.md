@@ -4,7 +4,7 @@
 
 ## 启用条件
 
-本 PR 审查通过并合并后，在仓库 Settings → Secrets and variables → Actions 添加 `SVE_TABLE_KEY`（值使用本地已有的配表解密参数）与 `SVE_CODEPUSH_KEY`（官方客户端 CodePush 部署密钥，用于当主清单仅提供缩略图时拉取 745×1040 高清卡图映射）。不要把值写进代码、PR、日志或命令行参数。`SVE_TABLE_KEY` 未配置时更新任务会明确失败，已发布的卡池不受影响；`SVE_CODEPUSH_KEY` 未配置或拉取失败时，旧卡会保留既有高清映射不降级，仅新增卡临时回退缩略图。
+本 PR 审查通过并合并后，在仓库 Settings → Secrets and variables → Actions 添加 `SVE_TABLE_KEY`（值使用本地已有的配表解密参数，同时供 `pages.yml` 生成无损 WebP 缩略图）与 `SVE_CODEPUSH_KEY`（官方客户端 CodePush 部署密钥，用于当主清单仅提供缩略图时拉取 745×1040 高清卡图映射）。不要把值写进代码、PR、日志或命令行参数。`SVE_TABLE_KEY` 未配置时更新任务会明确失败，已发布的卡池不受影响；`SVE_CODEPUSH_KEY` 未配置或拉取失败时，旧卡会保留既有高清映射不降级，仅新增卡临时回退缩略图。
 
 工作流需要 `contents: write` 提交数据、`actions: write` 请求现有 Pages 工作流。若 main 启用保护规则，应允许此更新方式，或另行改为自动数据 PR；推送被拒绝时任务停止，不强制推送。
 
@@ -24,7 +24,7 @@ node scripts/deckcode.mjs selftest
 node scripts/scan_secrets.mjs
 ```
 
-运行 `tests/regression/` 下所有 `.mjs` 可验证运行时启动、旧卡组保护、备份、移动端浮层、主题卡池和图片噪点算法。CI 与发布前工作流都会执行它们。
+运行 `tests/regression/` 下所有 `.mjs` 可验证运行时启动、旧卡组保护、备份、移动端浮层和主题卡池；`python -m unittest tests/test_card_thumbnails.py` 验证缩略图 AES 解密与降级剥离逻辑。CI 与发布前工作流都会执行它们。
 
 ## 更新规则
 

@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import { webcrypto } from 'node:crypto';
 import { sha256 } from '../scripts/card-pool.mjs';
 
-const app = fs.readFileSync(new URL('../app.js', import.meta.url), 'utf8');
+const app = fs.readFileSync(new URL('../app.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const source = app.match(/async function loadCardPool\(\) \{[\s\S]*?\n  \}\n\n/)[0];
 const text = JSON.stringify([{ id: 'BP20-001SC', sid: 6058 }]);
 const metadata = { schemaVersion: 1, dataVersion: sha256(text), count: 1 };
