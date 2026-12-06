@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "dataVersion": "8527ba50ab53d8ab7d75b473a9755c1704e2380167bca974f5795078f7c3acfe",
-  "updatedAt": "2026-12-06T12:41:09.414Z",
+  "updatedAt": "2026-12-06T20:35:50.295Z",
   "count": 6341,
   "skillTextCount": 6104,
   "boxes": {
@@ -67,6 +67,11 @@
       "Resources.配表.cardMasterShortIdCsv": "61a18c3a3d5ce032dd8c98afedd5ab6e",
       "Resources.配表.卡盒配表Utf8Csv": "f69611b79d374549a3aa6b08cef6ad3d"
     },
-    "imageSource": "preserved-and-thumbnail"
+    "imageSource": "codepush-full",
+    "codePush": {
+      "label": "v226",
+      "packageHash": "bc6530198dcfa9f5b97c7be8d04481f3a59cbd0d0266cc7afc7db252b14a6e2a",
+      "tableHashesMatch": true
+    }
   }
 }
