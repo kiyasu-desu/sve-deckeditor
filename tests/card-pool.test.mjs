@@ -3,10 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import zlib from 'node:zlib';
 import CryptoJS from '../lib/crypto-js.js';
 import {
-  DISCOVERY_URL, PRODUCTION_API, CDN, parseCsv, parseManifest, selectProductionServer,
-  resourceUrl, buildCards, validateCards, themeOf, sha256,
+  DISCOVERY_URL, PRODUCTION_API, CDN, CODEPUSH_UPDATE_CHECK_URL, CODEPUSH_DOWNLOAD_ORIGIN,
+  CODEPUSH_DOWNLOAD_PREFIX, CODEPUSH_BUNDLE_ENTRY, parseCsv, parseManifest, selectProductionServer,
+  resourceUrl, codePushDownloadUrl, extractZipEntry, parseBundleResources, hasFullCardImages,
+  buildCards, validateCards, themeOf, sha256,
 } from '../scripts/card-pool.mjs';
 import { updateCards, downloadText } from '../scripts/update-cards.mjs';
 
@@ -25,6 +28,7 @@ const server = { address: PRODUCTION_API, platform: 'android', appVer: '1.2.0',
   channel: 'all', isDebug: '0', server: '正式服android-1.2.0', manifest_all_url: manifestUrl };
 const discovery = (items = [server]) => ({ status: 'success', items });
 const image = (id, hash = 'a'.repeat(32)) => ({ name: `Resources.卡牌图片.${id.replaceAll('-', '')}Jpg`, hash, size: 100, ext: '.jpg' });
+const thumbImage = (id, hash = 'b'.repeat(32)) => ({ name: `Resources.卡牌图片缩略图.${id.replaceAll('-', '')}Jpg`, hash, size: 50, ext: '.jpg' });
 const imageMap = (...ids) => new Map(ids.map((id) => { const e = image(id); return [e.name, e]; }));
 const baseCards = () => buildCards(table([row()]), sids([{ card_id: 'BP01-001SC', short_id: '1' }]), imageMap('BP01-001SC'));
 const csv = (header, rows) => '\uFEFF' + [header, ...rows.map((r) => header.map((k) => r[k] || ''))]
@@ -162,4 +166,212 @@ test('downloader retries transient failures and refuses redirects outside the al
   });
   assert.equal(text, 'ok'); assert.equal(attempts, 2);
   await assert.rejects(downloadText('https://untrusted.invalid/'), /approved CDN/);
+});
+
+function buildZip(entries) {
+  const localParts = [];
+  const cdParts = [];
+  let offset = 0;
+  for (const { name, data, method = 8, dataDescriptor = false } of entries) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const raw = Buffer.isBuffer(data) ? data : Buffer.from(data, 'utf8');
+    const payload = method === 0 ? raw : zlib.deflateRawSync(raw);
+    const crc = zlib.crc32(raw) >>> 0;
+    const flags = dataDescriptor ? 0x0808 : 0x0800;
+
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(flags, 6);
+    lfh.writeUInt16LE(method, 8);
+    lfh.writeUInt32LE(dataDescriptor ? 0 : crc, 14);
+    lfh.writeUInt32LE(dataDescriptor ? 0 : payload.length, 18);
+    lfh.writeUInt32LE(dataDescriptor ? 0 : raw.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+
+    const dd = dataDescriptor ? Buffer.alloc(16) : Buffer.alloc(0);
+    if (dataDescriptor) {
+      dd.writeUInt32LE(0x08074b50, 0);
+      dd.writeUInt32LE(crc, 4);
+      dd.writeUInt32LE(payload.length, 8);
+      dd.writeUInt32LE(raw.length, 12);
+    }
+
+    const cdfh = Buffer.alloc(46);
+    cdfh.writeUInt32LE(0x02014b50, 0);
+    cdfh.writeUInt16LE(20, 4);
+    cdfh.writeUInt16LE(20, 6);
+    cdfh.writeUInt16LE(flags, 8);
+    cdfh.writeUInt16LE(method, 10);
+    cdfh.writeUInt32LE(crc, 16);
+    cdfh.writeUInt32LE(payload.length, 20);
+    cdfh.writeUInt32LE(raw.length, 24);
+    cdfh.writeUInt16LE(nameBuf.length, 28);
+    cdfh.writeUInt32LE(offset, 42);
+
+    localParts.push(lfh, nameBuf, payload, dd);
+    cdParts.push(cdfh, nameBuf);
+    offset += lfh.length + nameBuf.length + payload.length + dd.length;
+  }
+  const cd = Buffer.concat(cdParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cd.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...localParts, cd, eocd]);
+}
+
+function makeBundleText(resourcesObj) {
+  const escaped = JSON.stringify(resourcesObj).replace(/[^\x00-\x7f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  return `var __BUNDLE_START_TIME__=0;\n__d(function(e,c,b,p,a,s,d){s.Resources=${escaped}},1219,[]);\n`;
+}
+
+test('extractZipEntry handles Store and Deflate-with-data-descriptor entries and rejects invalid inputs', () => {
+  const storeZip = buildZip([{ name: CODEPUSH_BUNDLE_ENTRY, data: 'hello-store', method: 0 }]);
+  assert.equal(extractZipEntry(storeZip).toString('utf8'), 'hello-store');
+
+  const ddZip = buildZip([
+    { name: 'resources/other.txt', data: 'ignore', method: 8, dataDescriptor: true },
+    { name: CODEPUSH_BUNDLE_ENTRY, data: 'hello-deflate-dd', method: 8, dataDescriptor: true },
+  ]);
+  assert.equal(extractZipEntry(ddZip).toString('utf8'), 'hello-deflate-dd');
+
+  assert.throws(() => extractZipEntry(ddZip, 'missing.txt'), /Missing ZIP entry/);
+  assert.throws(() => extractZipEntry(ddZip, CODEPUSH_BUNDLE_ENTRY, { maxBytes: 4 }), /size limit/);
+  assert.throws(() => extractZipEntry(Buffer.from('not-a-zip')), /Invalid ZIP/);
+});
+
+test('parseBundleResources and codePushDownloadUrl validate CodePush bundle data and download URLs', () => {
+  const bundle = makeBundleText({
+    'Resources.卡牌图片.BP01001SCJpg': 'c'.repeat(32) + '.jpg',
+    'Resources.配表.卡牌配表Utf8Csv': '1'.repeat(32) + '.csv',
+  });
+  const parsed = parseBundleResources(bundle);
+  assert.equal(parsed.get('Resources.卡牌图片.BP01001SCJpg').hash, 'c'.repeat(32));
+  assert.throws(() => parseBundleResources('var x = {};'), /Expected exactly one Resources map/);
+  assert.throws(() => parseBundleResources(bundle + '\n' + bundle), /Expected exactly one Resources map/);
+  assert.throws(() => parseBundleResources(makeBundleText({ 'Resources.x': 'bad-hash.jpg' })), /Malformed bundle resource hash/);
+
+  const validUrl = `${CODEPUSH_DOWNLOAD_ORIGIN}${CODEPUSH_DOWNLOAD_PREFIX}pkg123`;
+  assert.equal(codePushDownloadUrl(validUrl), validUrl);
+  assert.throws(() => codePushDownloadUrl('https://other.invalid/beta-code-push/pkg123'), /approved origin/);
+  assert.throws(() => codePushDownloadUrl(`${CODEPUSH_DOWNLOAD_ORIGIN}/other/pkg123`), /approved origin/);
+  assert.throws(() => codePushDownloadUrl(`https://user:pass@s3v2.nie.netease.com${CODEPUSH_DOWNLOAD_PREFIX}pkg123`), /approved origin/);
+});
+
+function switchFixtureToThumbnails(f, { cardIds = ['BP01-001SC', 'BP20-001SC'], bundleEntries = null, codePushKeyValue = 'cp-fixture-key-value' } = {}) {
+  const names = ['卡牌配表Utf8Csv', 'cardMasterShortIdCsv', '卡盒配表Utf8Csv'];
+  const resources = names.map((name, i) => ({ name: 'Resources.配表.' + name, hash: String(i + 1).repeat(32), size: 100, ext: '.csv' }));
+  const thumbs = cardIds.map((id) => thumbImage(id));
+  const thumbManifest = [...resources, ...thumbs].map((e) => [e.name, e.hash, e.size, e.ext].join(',')).join('\n');
+  f.responses.set(manifestUrl, thumbManifest);
+
+  const checkUrl = `${CODEPUSH_UPDATE_CHECK_URL}?${new URLSearchParams({
+    deployment_key: codePushKeyValue,
+    app_version: '1.2.0',
+    client_unique_id: 'sve-deckeditor',
+  })}`;
+  const downloadUrl = `${CODEPUSH_DOWNLOAD_ORIGIN}${CODEPUSH_DOWNLOAD_PREFIX}lt3g-fixture`;
+  if (bundleEntries) {
+    const zip = buildZip([{ name: CODEPUSH_BUNDLE_ENTRY, data: makeBundleText(bundleEntries), method: 8, dataDescriptor: true }]);
+    f.responses.set(checkUrl, JSON.stringify({
+      update_info: { download_url: downloadUrl, is_available: true, label: 'v226', package_hash: 'd'.repeat(64) },
+    }));
+    f.responses.set(downloadUrl, zip);
+  }
+  return { checkUrl, downloadUrl, resources };
+}
+
+test('thumbnail-only manifest uses CodePush full-res images for old and new cards and stays idempotent', async (t) => {
+  const f = await fixture(t);
+  const cpKey = 'cp-fixture-key-value';
+  const bundleObj = {
+    'Resources.配表.卡牌配表Utf8Csv': '1'.repeat(32) + '.csv',
+    'Resources.配表.cardMasterShortIdCsv': '2'.repeat(32) + '.csv',
+    'Resources.配表.卡盒配表Utf8Csv': '3'.repeat(32) + '.csv',
+    'Resources.卡牌图片.BP01001SCJpg': 'c'.repeat(32) + '.jpg',
+    'Resources.卡牌图片.BP20001SCJpg': 'e'.repeat(32) + '.jpg',
+  };
+  switchFixtureToThumbnails(f, { bundleEntries: bundleObj, codePushKeyValue: cpKey });
+  assert.equal(hasFullCardImages(parseManifest(f.responses.get(manifestUrl))), false);
+
+  const first = await updateCards({ ...f, codePushKey: cpKey, apply: true, now: () => '2026-12-06T00:00:00.000Z' });
+  assert.equal(first.applied, true);
+  assert.equal(first.warnings.length, 0);
+  assert.deepEqual(first.imageStats, { manifestFull: 0, codePushFull: 2, preservedPrevious: 0, manifestThumbnail: 0 });
+  const cards = JSON.parse(await fs.readFile(path.join(f.root, 'data/cards.json'), 'utf8'));
+  assert.equal(cards.find((c) => c.id === 'BP01-001SC').md5, 'c'.repeat(32));
+  assert.equal(cards.find((c) => c.id === 'BP20-001SC').md5, 'e'.repeat(32));
+  const meta = JSON.parse(await fs.readFile(path.join(f.root, 'data/pool-version.json'), 'utf8'));
+  assert.equal(meta.source.imageSource, 'codepush-full');
+  assert.deepEqual(meta.source.codePush, { label: 'v226', packageHash: 'd'.repeat(64), tableHashesMatch: true });
+
+  const second = await updateCards({ ...f, codePushKey: cpKey, apply: true, now: () => '2026-12-07T00:00:00.000Z' });
+  assert.equal(second.changed, false);
+  assert.equal(second.applied, false);
+});
+
+test('thumbnail-only manifest without codePushKey preserves existing HD images and falls back for new cards', async (t) => {
+  const f = await fixture(t);
+  switchFixtureToThumbnails(f);
+  const res = await updateCards({ ...f, codePushKey: '', apply: true, now: () => '2026-12-06T00:00:00.000Z' });
+  assert.equal(res.applied, true);
+  assert.equal(res.warnings.length, 1);
+  assert.deepEqual(res.imageStats, { manifestFull: 0, codePushFull: 0, preservedPrevious: 1, manifestThumbnail: 1 });
+  const cards = JSON.parse(await fs.readFile(path.join(f.root, 'data/cards.json'), 'utf8'));
+  assert.equal(cards.find((c) => c.id === 'BP01-001SC').md5, 'a'.repeat(32));
+  assert.equal(cards.find((c) => c.id === 'BP20-001SC').md5, 'b'.repeat(32));
+
+  f.responses.set(manifestUrl, f.responses.get(manifestUrl).split('\n').filter((l) => !l.includes('BP20001SC')).join('\n'));
+  await assert.rejects(updateCards({ ...f, codePushKey: '', apply: true }), /Missing image/);
+});
+
+test('CodePush failure falls back safely without leaking codePushKey in warnings', async (t) => {
+  const f = await fixture(t);
+  const cpKey = 'sensitive-cp-key-12345';
+  const { checkUrl } = switchFixtureToThumbnails(f, { bundleEntries: {}, codePushKeyValue: cpKey });
+  const baseFetch = f.fetchImpl;
+  const failingFetch = async (url, opts) => {
+    if (url === checkUrl) return new Response('error', { status: 503 });
+    return baseFetch(url, opts);
+  };
+  const res = await updateCards({ ...f, codePushKey: cpKey, fetchImpl: failingFetch, apply: true, now: () => '2026-12-06T00:00:00.000Z' });
+  assert.equal(res.applied, true);
+  assert.equal(res.warnings.length, 1);
+  assert(!res.warnings[0].includes(cpKey), 'Warning must never leak deployment key');
+  assert.deepEqual(res.imageStats, { manifestFull: 0, codePushFull: 0, preservedPrevious: 1, manifestThumbnail: 1 });
+});
+
+test('lagging CodePush temporarily falls back to thumbnail for new cards and upgrades once CodePush syncs', async (t) => {
+  const f = await fixture(t);
+  const cpKey = 'cp-fixture-key-value';
+  const oldBundleObj = {
+    'Resources.配表.卡牌配表Utf8Csv': '9'.repeat(32) + '.csv',
+    'Resources.卡牌图片.BP01001SCJpg': 'a'.repeat(32) + '.jpg',
+  };
+  const { downloadUrl } = switchFixtureToThumbnails(f, { bundleEntries: oldBundleObj, codePushKeyValue: cpKey });
+
+  const lagRun = await updateCards({ ...f, codePushKey: cpKey, apply: true, now: () => '2026-12-06T00:00:00.000Z' });
+  assert.equal(lagRun.applied, true);
+  assert.equal(lagRun.warnings.length, 1);
+  assert.deepEqual(lagRun.imageStats, { manifestFull: 0, codePushFull: 1, preservedPrevious: 0, manifestThumbnail: 1 });
+  let cards = JSON.parse(await fs.readFile(path.join(f.root, 'data/cards.json'), 'utf8'));
+  assert.equal(cards.find((c) => c.id === 'BP20-001SC').md5, 'b'.repeat(32));
+
+  const syncedBundleObj = {
+    'Resources.配表.卡牌配表Utf8Csv': '1'.repeat(32) + '.csv',
+    'Resources.配表.cardMasterShortIdCsv': '2'.repeat(32) + '.csv',
+    'Resources.配表.卡盒配表Utf8Csv': '3'.repeat(32) + '.csv',
+    'Resources.卡牌图片.BP01001SCJpg': 'a'.repeat(32) + '.jpg',
+    'Resources.卡牌图片.BP20001SCJpg': 'e'.repeat(32) + '.jpg',
+  };
+  f.responses.set(downloadUrl, buildZip([{ name: CODEPUSH_BUNDLE_ENTRY, data: makeBundleText(syncedBundleObj), method: 8, dataDescriptor: true }]));
+  const syncRun = await updateCards({ ...f, codePushKey: cpKey, apply: true, now: () => '2026-12-06T06:00:00.000Z' });
+  assert.equal(syncRun.applied, true);
+  assert.equal(syncRun.warnings.length, 0);
+  assert.deepEqual(syncRun.imageStats, { manifestFull: 0, codePushFull: 2, preservedPrevious: 0, manifestThumbnail: 0 });
+  cards = JSON.parse(await fs.readFile(path.join(f.root, 'data/cards.json'), 'utf8'));
+  assert.equal(cards.find((c) => c.id === 'BP20-001SC').md5, 'e'.repeat(32));
 });

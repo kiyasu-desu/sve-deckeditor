@@ -4,7 +4,7 @@
 
 ## 启用条件
 
-本 PR 审查通过并合并后，在仓库 Settings → Secrets and variables → Actions 添加 `SVE_TABLE_KEY`，值使用本地已有的配表解密参数。不要把值写进代码、PR、日志或命令行参数。未配置时更新任务会明确失败，已发布的卡池不受影响。
+本 PR 审查通过并合并后，在仓库 Settings → Secrets and variables → Actions 添加 `SVE_TABLE_KEY`（值使用本地已有的配表解密参数）与 `SVE_CODEPUSH_KEY`（官方客户端 CodePush 部署密钥，用于当主清单仅提供缩略图时拉取 745×1040 高清卡图映射）。不要把值写进代码、PR、日志或命令行参数。`SVE_TABLE_KEY` 未配置时更新任务会明确失败，已发布的卡池不受影响；`SVE_CODEPUSH_KEY` 未配置或拉取失败时，旧卡会保留既有高清映射不降级，仅新增卡临时回退缩略图。
 
 工作流需要 `contents: write` 提交数据、`actions: write` 请求现有 Pages 工作流。若 main 启用保护规则，应允许此更新方式，或另行改为自动数据 PR；推送被拒绝时任务停止，不强制推送。
 
@@ -12,7 +12,7 @@
 
 ## 本地命令
 
-需要 Node.js 22+，无 npm 依赖。在仓库根目录运行，并提前在当前进程环境中配置 `SVE_TABLE_KEY`：
+需要 Node.js 24+，无 npm 依赖。在仓库根目录运行，并提前在当前进程环境中配置 `SVE_TABLE_KEY`（可选配置 `SVE_CODEPUSH_KEY`）：
 
 ```sh
 node scripts/update-cards.mjs          # 检查并生成统计，不写文件
@@ -29,8 +29,11 @@ node scripts/scan_secrets.mjs
 ## 更新规则
 
 1. 从官方 `server_list` 发现配置，精确匹配正式 API、安卓平台、版本和渠道，并排除测试配置。当前客户端版本固定为 `1.2.0`；后续版本失配时停止，需要维护者核查后调整，不能自动猜测。
-2. 只访问固定官方 CDN，不跟随重定向；单个响应最多 12 MiB，20 秒超时，最多尝试 3 次。
+2. 只访问固定官方 CDN 与官方 CodePush 更新接口，不跟随重定向；普通文本响应最多 12 MiB（20 秒超时），CodePush 更新包最多 48 MiB（60 秒超时，bundle 最多 32 MiB），最多尝试 3 次。
 3. 获取清单中的卡牌、shortId、卡盒配表。CSV 支持 BOM、引号、逗号和多行文本；图片映射、主题归属随卡表一起生成。
+   - 若 `all_manifest.manifest` 包含 `Resources.卡牌图片.*`，直接使用主清单中的高清原图。
+   - 若主清单已切换为仅包含 `Resources.卡牌图片缩略图.*`（186×260），则通过 `SVE_CODEPUSH_KEY` 从官方 CodePush 获取同版本热更包中的 `resources/index.android.bundle`，提取其中完整 `Resources.卡牌图片.*` 高清原图映射（745×1040）。
+   - 若 `SVE_CODEPUSH_KEY` 未配置、CodePush 请求失败或热更包尚未覆盖某张新卡，则对已发布过的旧卡保留 `data/cards.json` 原高清 `md5`/`imgExt`（绝不降级），仅对未覆盖的新增卡临时回退到清单缩略图，待后续 CodePush 同步后自动升级为高清图。
 4. 旧卡号不能消失，旧 shortId 和已有主题不能改变。卡号与 shortId 必须唯一，必要字段和图片映射必须完整。新的特殊 `maxcount` 值需要人工核查。
 5. 官方表中两组历史重复 ID 保持已发布映射：`PR-113SC → 2355`，`BP15-SSP08SC → 4548`。新重复冲突、已知冲突内容变化或未知主题均停止发布。
 6. 检查通过才提交两个数据文件；没有变化不提交，保留原更新时间。不会自动修改 `app.js` 或版本号。
