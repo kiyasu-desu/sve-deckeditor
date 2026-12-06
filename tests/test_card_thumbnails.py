@@ -5,7 +5,9 @@ import importlib.util
 import io
 from pathlib import Path
 import struct
+import tempfile
 import unittest
+from unittest import mock
 import zlib
 
 from PIL import Image
@@ -150,6 +152,41 @@ class ThumbnailDecoderTests(unittest.TestCase):
         with Image.open(io.BytesIO(webp_bytes)) as out:
             self.assertEqual(out.format, "WEBP")
             self.assertEqual(out.size[0], MOD.WIDTH)
+
+    def test_build_isolates_cache_by_decode_mode(self):
+        try:
+            import cryptography  # noqa: F401
+        except ImportError:
+            self.skipTest("cryptography not installed for synthetic encryption fixture")
+
+        img = Image.new("RGB", (260, 360), (25, 140, 220))
+        buf = io.BytesIO()
+        img.save(buf, "JPEG", quality=90)
+        original_jpeg = buf.getvalue()
+        full_b64 = base64.b64encode(original_jpeg)
+        split = len(full_b64) - 48
+        key = "0123456789abcdef0123456789abcdef"
+        cipher_b64 = base64.b64encode(_encrypt_with_cryptography(full_b64[split:], key.encode("utf-8")))
+        gsf = f"{len(cipher_b64)}/a/a/".encode("ascii") + full_b64[:split] + cipher_b64
+        asset_key = ("0" * 32) + ".jpg"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            site_dir = root / "site"
+            cache_dir = root / "cache"
+            with mock.patch.object(MOD, "download", return_value=gsf) as dl:
+                MOD.build(site_dir, cache_dir, [asset_key], jobs=1, table_key=None)
+                self.assertEqual(dl.call_count, 1)
+                self.assertTrue((cache_dir / "stripped-tail" / (asset_key + ".webp")).is_file())
+                self.assertFalse((cache_dir / "decrypted").exists())
+                stripped_out = (site_dir / MOD.THUMB_PATH / (asset_key + ".webp")).read_bytes()
+
+                MOD.build(site_dir, cache_dir, [asset_key], jobs=1, table_key=key)
+                self.assertEqual(dl.call_count, 2)
+                decrypted_cache = cache_dir / "decrypted" / (asset_key + ".webp")
+                self.assertTrue(decrypted_cache.is_file())
+                self.assertEqual((site_dir / MOD.THUMB_PATH / (asset_key + ".webp")).read_bytes(), decrypted_cache.read_bytes())
+                self.assertNotEqual(stripped_out, b"")
 
 
 if __name__ == "__main__":

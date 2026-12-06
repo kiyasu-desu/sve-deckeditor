@@ -266,13 +266,15 @@ def asset_keys(cards, pool=None, limit=None):
 def build(site, cache, keys, jobs, table_key=None):
     output = site / THUMB_PATH
     output.mkdir(parents=True, exist_ok=True)
-    cache.mkdir(parents=True, exist_ok=True)
     expanded_key = _expand_decrypt_keys(table_key.encode("utf-8")) if table_key else None
-    print(f"Thumbnail decode mode: {'decrypted' if expanded_key else 'stripped-tail'}", flush=True)
+    mode = "decrypted" if expanded_key else "stripped-tail"
+    mode_cache = cache / mode
+    mode_cache.mkdir(parents=True, exist_ok=True)
+    print(f"Thumbnail decode mode: {mode}", flush=True)
 
     def build_one(key):
         filename = key + ".webp"
-        cached = cache / filename
+        cached = mode_cache / filename
         reused = cached.is_file()
         try:
             if not reused:
