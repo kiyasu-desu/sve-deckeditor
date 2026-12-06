@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "dataVersion": "8527ba50ab53d8ab7d75b473a9755c1704e2380167bca974f5795078f7c3acfe",
-  "updatedAt": "2026-11-08T06:59:36.248Z",
+  "updatedAt": "2026-12-06T12:41:09.414Z",
   "count": 6341,
   "skillTextCount": 6104,
   "boxes": {
@@ -57,8 +57,8 @@
   },
   "source": {
     "discoveryUrl": "https://api-sve.nie.netease.com/sve/api/v1/server_list",
-    "manifestUrl": "https://betasystem.gsf.netease.com/shadowverse_card/manifest/v1.2.0-all-202611031102-all_manifest.manifest",
-    "manifestSha256": "6c5ad63731b66cac19ca19c42c65623fed0501ce69430139f9fde3b5ba42f369",
+    "manifestUrl": "https://betasystem.gsf.netease.com/shadowverse_card/manifest/v0.0.5-all-202611091603-all_manifest.manifest",
+    "manifestSha256": "0620d4c2a38b334f1e59d24375ae6c8d0718aa34d545f55139eff1f7edb110dc",
     "platform": "android",
     "appVersion": "1.2.0",
     "channel": "all",
@@ -66,6 +66,7 @@
       "Resources.配表.卡牌配表Utf8Csv": "b330a46777c061ae43947136f9d905fa",
       "Resources.配表.cardMasterShortIdCsv": "61a18c3a3d5ce032dd8c98afedd5ab6e",
       "Resources.配表.卡盒配表Utf8Csv": "f69611b79d374549a3aa6b08cef6ad3d"
-    }
+    },
+    "imageSource": "preserved-and-thumbnail"
   }
 }
