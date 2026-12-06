@@ -66,7 +66,7 @@ try {
 
 say(!app.includes('thumbs.json'), '已不依赖 thumbs.json');
 say(!fs.existsSync('data/thumbs.json'), 'thumbs.json 未随仓库发布');
-const thumbDir = 'data/card-thumbs/v1';
+const thumbDir = 'data/card-thumbs/v2';
 if (fs.existsSync(`${thumbDir}/manifest.json`)) {
   try {
     const keys = JSON.parse(fs.readFileSync(`${thumbDir}/manifest.json`, 'utf8'));

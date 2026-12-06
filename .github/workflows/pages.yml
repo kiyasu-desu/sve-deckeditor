@@ -56,16 +56,30 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Determine thumbnail decode mode
+        id: thumb-mode
+        env:
+          SVE_TABLE_KEY: ${{ secrets.SVE_TABLE_KEY }}
+        run: |
+          if [ -n "$(printf '%s' "$SVE_TABLE_KEY" | tr -d '[:space:]')" ]; then
+            echo "mode=decrypted" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=stripped-tail" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Restore generated card thumbnails
         uses: actions/cache@v6
         with:
-          path: .imgcache/card-thumbs-v1
-          key: card-thumbs-pillow-12.3.0-${{ hashFiles('scripts/build-card-thumbnails.py') }}-${{ hashFiles('data/cards.json') }}
-          restore-keys: card-thumbs-pillow-12.3.0-${{ hashFiles('scripts/build-card-thumbnails.py') }}-
+          path: .imgcache/card-thumbs-v2/${{ steps.thumb-mode.outputs.mode }}
+          key: card-thumbs-v2-${{ steps.thumb-mode.outputs.mode }}-pillow-12.3.0-${{ hashFiles('scripts/build-card-thumbnails.py') }}-${{ hashFiles('data/cards.json') }}
+          restore-keys: card-thumbs-v2-${{ steps.thumb-mode.outputs.mode }}-pillow-12.3.0-${{ hashFiles('scripts/build-card-thumbnails.py') }}-
 
       - name: Build WebP card thumbnails
+        env:
+          SVE_TABLE_KEY: ${{ secrets.SVE_TABLE_KEY }}
         run: |
           python -m pip install Pillow==12.3.0
+          python -m unittest tests/test_card_thumbnails.py
           python scripts/build-card-thumbnails.py --site-dir _site
 
       - name: Push to gh-pages
