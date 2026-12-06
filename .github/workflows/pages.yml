@@ -26,13 +26,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout main
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: main
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '24'
 
       - name: Validate before publishing
         run: |
@@ -52,12 +52,12 @@ jobs:
           du -sh _site
           find _site -type f | sort
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
       - name: Restore generated card thumbnails
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .imgcache/card-thumbs-v1
           key: card-thumbs-pillow-12.3.0-${{ hashFiles('scripts/build-card-thumbnails.py') }}-${{ hashFiles('data/cards.json') }}

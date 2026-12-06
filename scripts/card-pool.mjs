@@ -1,10 +1,15 @@
 /** Pure parsing and validation for the official card-pool updater. No network or secrets. */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import zlib from 'node:zlib';
 
 export const DISCOVERY_URL = 'https://api-sve.nie.netease.com/sve/api/v1/server_list';
 export const PRODUCTION_API = 'https://api-sve.nie.netease.com/sve';
 export const CDN = 'https://betasystem.gsf.netease.com/';
+export const CODEPUSH_UPDATE_CHECK_URL = 'https://betasystem-micsrv-codepush.nie.netease.com/v0.1/public/codepush/update_check';
+export const CODEPUSH_DOWNLOAD_ORIGIN = 'https://s3v2.nie.netease.com';
+export const CODEPUSH_DOWNLOAD_PREFIX = '/beta-code-push/';
+export const CODEPUSH_BUNDLE_ENTRY = 'resources/index.android.bundle';
 
 export const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 const normalize = (s) => String(s).toLowerCase().replace(/[-_\s.]/g, '');
@@ -49,6 +54,119 @@ export function resourceUrl(url) {
   assert(parsed.origin === new URL(CDN).origin && !parsed.username && !parsed.password
     && !parsed.search && !parsed.hash, 'Resource URL is outside the approved CDN');
   return parsed.href;
+}
+
+export function codePushDownloadUrl(url) {
+  const parsed = new URL(url);
+  assert(parsed.origin === CODEPUSH_DOWNLOAD_ORIGIN
+    && parsed.pathname.startsWith(CODEPUSH_DOWNLOAD_PREFIX)
+    && !parsed.username && !parsed.password && !parsed.hash,
+  'CodePush download URL is outside the approved origin');
+  return parsed.href;
+}
+
+export function extractZipEntry(zipBuffer, entryName = CODEPUSH_BUNDLE_ENTRY, { maxBytes = 32 * 1024 * 1024 } = {}) {
+  const buf = Buffer.isBuffer(zipBuffer) ? zipBuffer : Buffer.from(zipBuffer);
+  assert(buf.length >= 22, 'Invalid ZIP archive');
+  const minOffset = Math.max(0, buf.length - 65557);
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= minOffset; i -= 1) {
+    if (buf.readUInt32LE(i) === 0x06054b50 && buf.readUInt16LE(i + 20) === buf.length - i - 22) {
+      eocd = i;
+      break;
+    }
+  }
+  assert(eocd >= 0, 'Invalid ZIP archive');
+  const totalEntries = buf.readUInt16LE(eocd + 10);
+  const cdSize = buf.readUInt32LE(eocd + 12);
+  const cdOffset = buf.readUInt32LE(eocd + 16);
+  assert(totalEntries !== 0xffff && cdSize !== 0xffffffff && cdOffset !== 0xffffffff, 'Unsupported Zip64 archive');
+  assert(cdOffset + cdSize <= eocd, 'Invalid ZIP central directory');
+
+  let pos = cdOffset;
+  const cdEnd = cdOffset + cdSize;
+  for (let idx = 0; idx < totalEntries && pos + 46 <= cdEnd; idx += 1) {
+    assert.equal(buf.readUInt32LE(pos), 0x02014b50, 'Invalid ZIP central directory entry');
+    const method = buf.readUInt16LE(pos + 10);
+    // CodePush ZIPs use data descriptors (flag 0x08), so local headers carry 0 sizes; trust central directory.
+    const compressedSize = buf.readUInt32LE(pos + 20);
+    const uncompressedSize = buf.readUInt32LE(pos + 24);
+    const nameLen = buf.readUInt16LE(pos + 28);
+    const extraLen = buf.readUInt16LE(pos + 30);
+    const commentLen = buf.readUInt16LE(pos + 32);
+    const localOffset = buf.readUInt32LE(pos + 42);
+    assert(pos + 46 + nameLen + extraLen + commentLen <= cdEnd, 'Truncated ZIP central directory entry');
+    const name = buf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
+    pos += 46 + nameLen + extraLen + commentLen;
+    if (name !== entryName) continue;
+
+    assert(uncompressedSize <= maxBytes, 'ZIP entry exceeds size limit');
+    assert(localOffset + 30 <= buf.length && buf.readUInt32LE(localOffset) === 0x04034b50, 'Invalid ZIP local file header');
+    const lNameLen = buf.readUInt16LE(localOffset + 26);
+    const lExtraLen = buf.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + lNameLen + lExtraLen;
+    const dataEnd = dataStart + compressedSize;
+    assert(dataEnd <= buf.length, 'Truncated ZIP entry payload');
+    const payload = buf.subarray(dataStart, dataEnd);
+    if (method === 0) {
+      assert.equal(payload.length, uncompressedSize, 'ZIP entry size mismatch');
+      return Buffer.from(payload);
+    }
+    if (method === 8) {
+      const out = zlib.inflateRawSync(payload, { maxOutputLength: maxBytes });
+      assert.equal(out.length, uncompressedSize, 'ZIP entry size mismatch');
+      return out;
+    }
+    assert.fail(`Unsupported ZIP compression method: ${method}`);
+  }
+  assert.fail(`Missing ZIP entry: ${entryName}`);
+}
+
+function scanJsonObjectEnd(text, start) {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+    } else if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
+export function parseBundleResources(bundleText) {
+  const candidates = [];
+  for (const match of bundleText.matchAll(/[A-Za-z_$][\w$]*\.Resources\s*=\s*\{/g)) {
+    const start = bundleText.indexOf('{', match.index);
+    const end = scanJsonObjectEnd(bundleText, start);
+    assert(end > start, 'Unterminated Resources map in CodePush bundle');
+    let parsed;
+    try { parsed = JSON.parse(bundleText.slice(start, end)); }
+    catch { continue; }
+    if (parsed && typeof parsed === 'object' && Object.keys(parsed).some((k) => k.startsWith('Resources.'))) {
+      candidates.push(parsed);
+    }
+  }
+  assert.equal(candidates.length, 1, 'Expected exactly one Resources map in CodePush bundle');
+  const entries = new Map();
+  for (const [name, value] of Object.entries(candidates[0])) {
+    assert(typeof value === 'string', `Malformed bundle resource value: ${name}`);
+    const m = /^([a-f0-9]{32})(\.[a-z0-9]+)$/i.exec(value);
+    assert(m, `Malformed bundle resource hash: ${name}`);
+    entries.set(name, { name, hash: m[1].toLowerCase(), ext: m[2].toLowerCase() });
+  }
+  assert(entries.size > 0, 'Empty bundle Resources map');
+  return entries;
 }
 
 export function selectProductionServer(payload, { platform = 'android', appVersion = '1.2.0', channel = 'all' } = {}) {
@@ -133,23 +251,61 @@ export function themeOf(row) {
     || THEMES.find((t) => (row.type || '').startsWith(t.prefix)))?.id;
 }
 
-export function buildCards(cardTable, sidTable, entries) {
+function collectCardImages(entries, pattern) {
+  const images = new Map();
+  for (const e of entries.values()) {
+    const match = pattern.exec(e.name);
+    if (match && /^\.(jpg|png)$/.test(e.ext) && !images.has(normalize(match[1]))) {
+      images.set(normalize(match[1]), e);
+    }
+  }
+  return images;
+}
+
+export function hasFullCardImages(entries) {
+  return collectCardImages(entries, /^Resources\.卡牌图片\.(.+?)(Jpg|Png)$/).size > 0;
+}
+
+export function hasCompleteFullCardImages(cardTable, entries) {
+  requireColumns(cardTable, ['card_id']);
+  const rows = resolveRows(cardTable.rows);
+  const manifestFull = collectCardImages(entries, /^Resources\.卡牌图片\.(.+?)(Jpg|Png)$/);
+  return [...rows.keys()].every((id) => manifestFull.has(normalize(id)));
+}
+
+export function buildCardsWithStats(cardTable, sidTable, entries, { bundleResources = null, previous = [] } = {}) {
   requireColumns(cardTable, ['card_id', 'card_box_id', 'card_id_jpn', 'card_name', 'card_mode', 'is_evolve',
     'rarity', 'class', 'category_1', 'category_2', 'type', 'cost', 'attack', 'life', 'skill_text', 'extra_text', 'deckType', '备注']);
   requireColumns(sidTable, ['card_id', 'short_id']);
   const rows = resolveRows(cardTable.rows);
   const sids = resolveRows(sidTable.rows, true);
-  const images = new Map();
-  for (const e of entries.values()) {
-    const match = /^Resources\.卡牌图片\.(.+?)(Jpg|Png)$/.exec(e.name);
-    if (match && /^\.(jpg|png)$/.test(e.ext) && !images.has(normalize(match[1]))) {
-      images.set(normalize(match[1]), e);
-    }
-  }
+  const manifestFull = collectCardImages(entries, /^Resources\.卡牌图片\.(.+?)(Jpg|Png)$/);
+  const manifestThumbs = collectCardImages(entries, /^Resources\.卡牌图片缩略图\.(.+?)(Jpg|Png)$/);
+  const bundleFull = bundleResources
+    ? collectCardImages(bundleResources, /^Resources\.卡牌图片\.(.+?)(Jpg|Png)$/)
+    : new Map();
+  const previousById = new Map(previous.map((c) => [c.id, c]));
+  const imageStats = { manifestFull: 0, codePushFull: 0, preservedPrevious: 0, manifestThumbnail: 0 };
   const number = (s) => s === '' ? null : Number(s);
-  return [...rows.values()].map((r) => {
+  const cards = [...rows.values()].map((r) => {
     assert(!r.maxcount || r.maxcount === '3', `Unsupported maxcount for ${r.card_id}`);
-    const image = images.get(normalize(r.card_id));
+    const key = normalize(r.card_id);
+    const thumb = manifestThumbs.get(key);
+    let image = manifestFull.get(key);
+    if (image) {
+      imageStats.manifestFull += 1;
+    } else if ((image = bundleFull.get(key))) {
+      imageStats.codePushFull += 1;
+    } else if (thumb) {
+      const prev = previousById.get(r.card_id);
+      if (prev && /^[a-f0-9]{32}$/.test(prev.md5) && /^\.(jpg|png)$/.test(prev.imgExt)) {
+        image = { hash: prev.md5, ext: prev.imgExt };
+        imageStats.preservedPrevious += 1;
+      } else {
+        image = thumb;
+        imageStats.manifestThumbnail += 1;
+      }
+    }
     assert(image, `Missing image mapping: ${r.card_id}`);
     const card = {
       id: r.card_id, box: r.card_box_id, no: r.card_id_jpn, name: r.card_name,
@@ -164,6 +320,11 @@ export function buildCards(cardTable, sidTable, entries) {
     if (theme) card.theme = theme;
     return card;
   });
+  return { cards, imageStats };
+}
+
+export function buildCards(cardTable, sidTable, entries, options = {}) {
+  return buildCardsWithStats(cardTable, sidTable, entries, options).cards;
 }
 
 export function validateCards(cards, previous = []) {
