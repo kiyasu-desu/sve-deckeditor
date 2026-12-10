@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
-  "dataVersion": "8527ba50ab53d8ab7d75b473a9755c1704e2380167bca974f5795078f7c3acfe",
-  "updatedAt": "2026-12-06T20:35:50.295Z",
-  "count": 6341,
-  "skillTextCount": 6104,
+  "dataVersion": "7bc1069d577816cf887b6615a9bc3d5b0e67b7fb1932cc31aba3eebb6c772384",
+  "updatedAt": "2026-12-10T22:52:51.460Z",
+  "count": 6628,
+  "skillTextCount": 6388,
   "boxes": {
     "BP01": 273,
     "SD01": 22,
@@ -12,7 +12,7 @@
     "SD04": 22,
     "SD05": 23,
     "SD06": 23,
-    "PR": 465,
+    "PR": 501,
     "BP02": 205,
     "BP03": 185,
     "CSD01": 34,
@@ -48,29 +48,30 @@
     "ETD06": 21,
     "ETD07": 27,
     "ETD08": 23,
-    "BP20": 266
+    "BP20": 266,
+    "BP21": 251
   },
   "latestBox": {
-    "id": "BP20",
-    "name": "灾杰的继承者",
-    "releaseDay": "2026.11.5"
+    "id": "BP21",
+    "name": "学院大乱斗",
+    "releaseDay": "2026.12.11"
   },
   "source": {
     "discoveryUrl": "https://api-sve.nie.netease.com/sve/api/v1/server_list",
-    "manifestUrl": "https://betasystem.gsf.netease.com/shadowverse_card/manifest/v0.0.5-all-202611091603-all_manifest.manifest",
-    "manifestSha256": "0620d4c2a38b334f1e59d24375ae6c8d0718aa34d545f55139eff1f7edb110dc",
+    "manifestUrl": "https://betasystem.gsf.netease.com/shadowverse_card/manifest/v0.0.5-all-202612101522-all_manifest.manifest",
+    "manifestSha256": "eaf47c9751f3be6c861ad55f3a7bdd05e1455a382597d943657080d5e9640e51",
     "platform": "android",
     "appVersion": "1.2.0",
     "channel": "all",
     "tables": {
-      "Resources.配表.卡牌配表Utf8Csv": "b330a46777c061ae43947136f9d905fa",
-      "Resources.配表.cardMasterShortIdCsv": "61a18c3a3d5ce032dd8c98afedd5ab6e",
-      "Resources.配表.卡盒配表Utf8Csv": "f69611b79d374549a3aa6b08cef6ad3d"
+      "Resources.配表.卡牌配表Utf8Csv": "97a6da155657477c32d6ea8bc2235e23",
+      "Resources.配表.cardMasterShortIdCsv": "57a6ab1f383a979b83fc38f8893b5806",
+      "Resources.配表.卡盒配表Utf8Csv": "24a87b2db4b78db318a35c69f4aba48b"
     },
     "imageSource": "codepush-full",
     "codePush": {
-      "label": "v226",
-      "packageHash": "bc6530198dcfa9f5b97c7be8d04481f3a59cbd0d0266cc7afc7db252b14a6e2a",
+      "label": "v228",
+      "packageHash": "0c8ce6f78a725d9b55029bcb6ff7bbaa1e144504d061abe8eb3b7bf36c65a9d5",
       "tableHashesMatch": true
     }
   }
